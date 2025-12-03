@@ -1,0 +1,871 @@
+#!/bin/bash
+# quick-test.sh (qtest) - Simple AI-assisted test generator
+# Usage: qtest "Course Name" L#
+
+set -e
+
+# Color codes
+RED=$'\033[0;31m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'
+CYAN=$'\033[0;36m'
+NC=$'\033[0m' # No Color
+
+# Configuration
+VAULT_PATH="$HOME/Documents/Main"
+SCHOOL_PATH="$VAULT_PATH/School/Year 3"
+
+# Help message
+show_help() {
+    cat << EOF
+${CYAN}Quick Test Generator (qtest)${NC}
+
+${YELLOW}Usage:${NC}
+    qtest [-t] [-T] [-w] [-n] "Course Name" L#[,L#,...] ["scope constraint"]
+
+${YELLOW}Examples:${NC}
+    qtest "CSC 225" L5
+    qtest "ASTR 101" L12
+    qtest "CSC 225" L1,L2,L3,L4                  # Multi-lecture (auto-detected)
+    qtest -t "ASTR 101" L25                      # Extract text from PDF slides
+    qtest -w "CSC 225" L5                        # Focus on weak areas
+    qtest -n "CSC 225" L5                        # Avoid previous questions
+    qtest -t "CSC 225" L1,L5,L10                 # Multi-lecture with text extraction
+    qtest "CSC 225" L10 "Only up to lecture slide about red-black trees"
+    qtest "ASTR 101" L8 "Only up to but not including slides on fusion"
+
+    # Sample tests are automatically detected if they exist in:
+    #   - Tests/Sample Tests/ directory, OR
+    #   - lecture frontmatter (sample_test: path/to/file.pdf)
+
+${YELLOW}What this does:${NC}
+    1. Finds your lecture file(s)
+    2. Checks if slides are referenced in the lecture's frontmatter
+    3. Creates a test file template in Tests/ directory
+    4. Automatically requests Claude Code to generate the test
+    5. Claude Code reads the files and populates the test
+    6. For multi-lecture mode: generates cross-lecture questions
+
+${YELLOW}Slides Integration:${NC}
+    Add to your lecture note's frontmatter:
+
+    ---
+    slides: School/Year 3/CSC 225/Slides/10-red-black.pdf
+    ---
+
+    qtest will automatically detect and include the slides when
+    generating questions. This ensures comprehensive coverage of
+    topics you might have missed in your notes.
+
+${YELLOW}Sample Test Style Matching:${NC}
+    qtest can match your professor's test style by using sample tests
+    as references. Two ways to provide samples:
+
+    1. Course-level (recommended): Create Tests/Sample Tests/ directory
+       CSC 225/Tests/Sample Tests/midterm-sample.pdf
+
+    2. Lecture-specific: Add to frontmatter
+       ---
+       sample_test: School/Year 3/CSC 225/Tests/Sample Tests/exam1.pdf
+       ---
+
+    Priority: Frontmatter overrides course-level directory
+    Supports: PDF, markdown (.md), and text (.txt) files
+
+    When samples are found, qtest analyzes their question style,
+    difficulty, and perspective to generate matching questions.
+
+${YELLOW}Scope Constraint (Optional):${NC}
+    The third parameter lets you limit test coverage:
+
+    • "Only up to lecture slide about X" - Stop at specific topic
+    • "Only up to but not including slides on Y" - Exclude certain topics
+    • Any custom constraint to guide Claude Code's test generation
+
+${YELLOW}Multi-Lecture:${NC}
+    Specify multiple lectures as comma-separated (e.g., L1,L2,L3)
+    Mode is auto-detected - no flag needed!
+    Generates at least 2 cross-lecture comparison questions
+
+${YELLOW}Options:${NC}
+    -w            Weakness-focused mode: analyze previous tests in old/ directory
+                  Looks for X-marked answers and self-assessment notes
+                  Generates questions targeting your weak areas
+    -n            Novel questions mode: analyze previous tests in old/ directory
+                  Extracts all questions from previous tests
+                  Generates NEW questions covering different concepts/topics
+                  Use this to comprehensively cover all material without repetition
+    -t            Extract text from PDF slides instead of sending the full PDF
+                  (useful for large PDF files that exceed API limits)
+    -T            Enable think/plan mode in Claude Code (shows reasoning)
+    -h, --help    Show this help message
+EOF
+}
+
+# Parse old tests for weaknesses
+parse_weaknesses() {
+    local course_path="$1"
+    local old_dir="$course_path/Tests/old"
+    local weaknesses=""
+
+    if [ ! -d "$old_dir" ]; then
+        return
+    fi
+
+    # Find all test files in old/ directory
+    while IFS= read -r test_file; do
+        [ -f "$test_file" ] || continue
+
+        # Extract questions with X marks (wrong answers)
+        local in_questions=false
+        local current_question=""
+        local question_num=""
+
+        while IFS= read -r line; do
+            # Check if we're in the Questions section
+            if [[ "$line" =~ ^##[[:space:]]*Questions ]]; then
+                in_questions=true
+                continue
+            fi
+
+            # Check if we've left the Questions section
+            if [[ "$in_questions" == true && "$line" =~ ^## ]]; then
+                in_questions=false
+            fi
+
+            # If in questions section, look for question numbers and X marks
+            if [[ "$in_questions" == true ]]; then
+                # Match question number (e.g., "1)", "2.", "15)")
+                if [[ "$line" =~ ^[[:space:]]*([0-9]+)[\)\.] ]]; then
+                    # Save previous question if it had an X
+                    if [[ "$current_question" =~ X ]]; then
+                        weaknesses+="Question $question_num from $(basename "$test_file"): $current_question"$'\n\n'
+                    fi
+
+                    question_num="${BASH_REMATCH[1]}"
+                    current_question="$line"$'\n'
+                elif [[ -n "$current_question" && -n "$line" ]]; then
+                    current_question+="$line"$'\n'
+                fi
+            fi
+        done < "$test_file"
+
+        # Check last question
+        if [[ "$current_question" =~ X ]]; then
+            weaknesses+="Question $question_num from $(basename "$test_file"): $current_question"$'\n\n'
+        fi
+
+        # Extract self-assessment notes
+        local in_self_assessment=false
+        local assessment_content=""
+
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^##[[:space:]]*Self-Assessment ]]; then
+                in_self_assessment=true
+                continue
+            fi
+
+            if [[ "$in_self_assessment" == true && "$line" =~ ^## ]]; then
+                break
+            fi
+
+            if [[ "$in_self_assessment" == true && -n "$line" && ! "$line" =~ ^[[:space:]]*$ && ! "$line" =~ ^\*\*.*:\*\*[[:space:]]*$ ]]; then
+                # Skip lines that are just headers like "**Areas needing review:**"
+                if [[ ! "$line" =~ ^\*\* ]]; then
+                    assessment_content+="$line"$'\n'
+                fi
+            fi
+        done < "$test_file"
+
+        if [[ -n "$assessment_content" ]]; then
+            weaknesses+="Self-assessment from $(basename "$test_file"):"$'\n'"$assessment_content"$'\n\n'
+        fi
+
+    done < <(find "$old_dir" -type f -name "*.md" 2>/dev/null)
+
+    echo "$weaknesses"
+}
+
+# Find sample tests (course-level directory or frontmatter)
+find_sample_tests() {
+    local course_path="$1"
+    local lecture_file="$2"
+    local sample_files=()
+
+    # Check for frontmatter sample_test or sample_tests property
+    local frontmatter_sample=$(awk '/^---$/{if(++n==2){exit}} n==1 && /^sample_test:/ {sub(/^sample_test: */, ""); print}' "$lecture_file")
+    local frontmatter_samples=$(awk '/^---$/{if(++n==2){exit}} n==1 && /^sample_tests:/ {sub(/^sample_tests: */, ""); print}' "$lecture_file")
+
+    # Priority 1: Frontmatter property (single or array)
+    if [ ! -z "$frontmatter_sample" ]; then
+        # Single sample_test property
+        local sample_path="$VAULT_PATH/$frontmatter_sample"
+        if [ -f "$sample_path" ]; then
+            sample_files+=("$sample_path")
+        fi
+    elif [ ! -z "$frontmatter_samples" ]; then
+        # Multiple sample_tests property (assume comma or space separated)
+        # Remove brackets if present: [file1.pdf, file2.pdf] -> file1.pdf, file2.pdf
+        frontmatter_samples=$(echo "$frontmatter_samples" | sed 's/[][]//g')
+        IFS=',' read -ra SAMPLES <<< "$frontmatter_samples"
+        for sample in "${SAMPLES[@]}"; do
+            sample=$(echo "$sample" | xargs)  # Trim whitespace
+            local sample_path="$VAULT_PATH/$sample"
+            if [ -f "$sample_path" ]; then
+                sample_files+=("$sample_path")
+            fi
+        done
+    fi
+
+    # Priority 2: Course-level Sample Tests directory (only if no frontmatter)
+    if [ ${#sample_files[@]} -eq 0 ]; then
+        local sample_dir="$course_path/Tests/Sample Tests"
+        if [ -d "$sample_dir" ]; then
+            while IFS= read -r file; do
+                sample_files+=("$file")
+            done < <(find "$sample_dir" -type f \( -name "*.pdf" -o -name "*.md" -o -name "*.txt" \) 2>/dev/null)
+        fi
+    fi
+
+    # Return the array (print each on a new line)
+    for file in "${sample_files[@]}"; do
+        echo "$file"
+    done
+}
+
+# Extract content from sample tests
+extract_sample_test_content() {
+    local sample_files=("$@")
+    local content=""
+
+    for sample_file in "${sample_files[@]}"; do
+        [ -f "$sample_file" ] || continue
+
+        content+="=== Sample Test: $(basename "$sample_file") ==="$'\n\n'
+
+        # Check file extension
+        local ext="${sample_file##*.}"
+        case "$ext" in
+            pdf)
+                # Extract text from PDF
+                if command -v pdftotext &> /dev/null; then
+                    local temp_file=$(mktemp)
+                    if pdftotext "$sample_file" "$temp_file" 2>/dev/null; then
+                        content+="$(cat "$temp_file")"$'\n\n'
+                        rm -f "$temp_file"
+                    else
+                        content+="[Error: Failed to extract text from PDF]"$'\n\n'
+                    fi
+                else
+                    content+="[Error: pdftotext not available]"$'\n\n'
+                fi
+                ;;
+            md|txt)
+                # Read markdown or text file directly
+                content+="$(cat "$sample_file")"$'\n\n'
+                ;;
+            *)
+                content+="[Skipped: Unsupported file type]"$'\n\n'
+                ;;
+        esac
+    done
+
+    echo "$content"
+}
+
+# Parse all questions from previous tests
+parse_previous_questions() {
+    local course_path="$1"
+    local old_dir="$course_path/Tests/old"
+    local previous_questions=""
+
+    if [ ! -d "$old_dir" ]; then
+        return
+    fi
+
+    # Find all test files in old/ directory
+    while IFS= read -r test_file; do
+        [ -f "$test_file" ] || continue
+
+        previous_questions+="=== Questions from $(basename "$test_file") ==="$'\n\n'
+
+        # Extract ALL questions (not just wrong ones)
+        local in_questions=false
+        local current_question=""
+        local question_num=""
+
+        while IFS= read -r line; do
+            # Check if we're in the Questions section
+            if [[ "$line" =~ ^##[[:space:]]*Questions ]]; then
+                in_questions=true
+                continue
+            fi
+
+            # Check if we've left the Questions section
+            if [[ "$in_questions" == true && "$line" =~ ^## ]]; then
+                # Save the last question before leaving Questions section
+                if [[ -n "$current_question" ]]; then
+                    previous_questions+="$current_question"$'\n'
+                    current_question=""
+                fi
+                in_questions=false
+            fi
+
+            # If in questions section, collect all questions
+            if [[ "$in_questions" == true ]]; then
+                # Match question number (e.g., "1)", "2.", "15)")
+                if [[ "$line" =~ ^[[:space:]]*([0-9]+)[\)\.] ]]; then
+                    # Save previous question if we have one
+                    if [[ -n "$current_question" ]]; then
+                        previous_questions+="$current_question"$'\n'
+                    fi
+
+                    question_num="${BASH_REMATCH[1]}"
+                    current_question="$line"$'\n'
+                elif [[ -n "$current_question" && -n "$line" ]]; then
+                    current_question+="$line"$'\n'
+                fi
+            fi
+        done < "$test_file"
+
+        # Don't forget the last question
+        if [[ -n "$current_question" ]]; then
+            previous_questions+="$current_question"$'\n'
+        fi
+
+        previous_questions+=$'\n'
+
+    done < <(find "$old_dir" -type f -name "*.md" 2>/dev/null)
+
+    echo "$previous_questions"
+}
+
+
+# Parse arguments
+EXTRACT_TEXT=false
+THINK_MODE=false
+MULTI_LECTURE=false
+WEAKNESS_MODE=false
+NOVEL_MODE=false
+
+if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+# Parse all flags
+while [[ "$1" == -* ]]; do
+    case "$1" in
+        -t)
+            EXTRACT_TEXT=true
+            shift
+            ;;
+        -T)
+            THINK_MODE=true
+            shift
+            ;;
+        -w)
+            WEAKNESS_MODE=true
+            shift
+            ;;
+        -n)
+            NOVEL_MODE=true
+            shift
+            ;;
+        *)
+            echo -e "${RED}Error: Unknown option $1${NC}"
+            exit 1
+            ;;
+    esac
+done
+
+if [ $# -lt 2 ]; then
+    echo -e "${RED}Error: Missing arguments${NC}"
+    echo "Usage: qtest [-t] [-T] [-w] [-n] \"Course Name\" L#[,L#,...] [\"scope constraint\"]"
+    echo "Try 'qtest --help' for more information"
+    exit 1
+fi
+
+COURSE="$1"
+LECTURE_NUM="$2"
+SCOPE_CONSTRAINT="${3:-}"  # Optional third parameter
+
+# Auto-detect multi-lecture mode if comma is present
+if [[ "$LECTURE_NUM" == *","* ]]; then
+    MULTI_LECTURE=true
+fi
+
+# Find course directory
+COURSE_PATH="$SCHOOL_PATH/$COURSE"
+if [ ! -d "$COURSE_PATH" ]; then
+    echo -e "${RED}Error: Course directory not found: $COURSE_PATH${NC}"
+    exit 1
+fi
+
+# Find lecture file(s)
+if [ "$MULTI_LECTURE" = true ]; then
+    # Multi-lecture mode: parse comma-separated list
+    IFS=',' read -ra LECTURE_NUMS <<< "$LECTURE_NUM"
+    LECTURE_FILES=()
+    LECTURE_NAMES=()
+
+    for LEC_NUM in "${LECTURE_NUMS[@]}"; do
+        # Trim whitespace
+        LEC_NUM=$(echo "$LEC_NUM" | xargs)
+
+        LEC_FILE=$(find "$COURSE_PATH" -maxdepth 1 -type f -name "${LEC_NUM}*.md" | head -1)
+
+        if [ -z "$LEC_FILE" ]; then
+            echo -e "${RED}Error: Lecture file not found matching ${LEC_NUM}*.md in $COURSE_PATH${NC}"
+            exit 1
+        fi
+
+        LECTURE_FILES+=("$LEC_FILE")
+        LECTURE_NAMES+=("$(basename "$LEC_FILE" .md)")
+        echo -e "${GREEN}Found lecture:${NC} $(basename "$LEC_FILE" .md)"
+    done
+else
+    # Single lecture mode (original behavior)
+    LECTURE_FILE=$(find "$COURSE_PATH" -maxdepth 1 -type f -name "${LECTURE_NUM}*.md" | head -1)
+
+    if [ -z "$LECTURE_FILE" ]; then
+        echo -e "${RED}Error: Lecture file not found matching ${LECTURE_NUM}*.md in $COURSE_PATH${NC}"
+        exit 1
+    fi
+
+    LECTURE_NAME=$(basename "$LECTURE_FILE" .md)
+    echo -e "${GREEN}Found lecture:${NC} $LECTURE_NAME"
+fi
+
+# Check for slides in frontmatter
+if [ "$MULTI_LECTURE" = true ]; then
+    # Multi-lecture mode: collect slides from all lectures
+    SLIDES_FILES=()
+    TEMP_TEXT_FILES=()
+
+    for LEC_FILE in "${LECTURE_FILES[@]}"; do
+        SLIDES_PROPERTY=$(awk '/^---$/{if(++n==2){exit}} n==1 && /^slides:/ {sub(/^slides: */, ""); print}' "$LEC_FILE")
+
+        if [ ! -z "$SLIDES_PROPERTY" ]; then
+            # Construct full path (property is relative to vault root)
+            SLIDES_FULL_PATH="$VAULT_PATH/$SLIDES_PROPERTY"
+
+            if [ -f "$SLIDES_FULL_PATH" ]; then
+                if [ "$EXTRACT_TEXT" = true ]; then
+                    # Extract text from PDF
+                    echo -e "${CYAN}Extracting text from PDF slides...${NC}"
+                    TEMP_TEXT_FILE=$(mktemp /tmp/qtest-slides-XXXXXX.txt)
+
+                    if pdftotext "$SLIDES_FULL_PATH" "$TEMP_TEXT_FILE" 2>/dev/null; then
+                        SLIDES_FILES+=("$TEMP_TEXT_FILE")
+                        TEMP_TEXT_FILES+=("$TEMP_TEXT_FILE")
+                        echo -e "${GREEN}✓ Extracted text from:${NC} $(basename "$SLIDES_FULL_PATH")"
+                    else
+                        echo -e "${RED}Error: Failed to extract text from PDF${NC}"
+                        rm -f "$TEMP_TEXT_FILE"
+                    fi
+                else
+                    SLIDES_FILES+=("$SLIDES_FULL_PATH")
+                    echo -e "${GREEN}Found slides:${NC} $(basename "$SLIDES_FULL_PATH")"
+                fi
+            else
+                echo -e "${YELLOW}Warning: Slides referenced in frontmatter but not found:${NC}"
+                echo -e "${YELLOW}  $SLIDES_FULL_PATH${NC}"
+            fi
+        fi
+    done
+else
+    # Single lecture mode (original behavior)
+    SLIDES_FILE=""
+    TEMP_TEXT_FILE=""
+    SLIDES_PROPERTY=$(awk '/^---$/{if(++n==2){exit}} n==1 && /^slides:/ {sub(/^slides: */, ""); print}' "$LECTURE_FILE")
+
+    if [ ! -z "$SLIDES_PROPERTY" ]; then
+        # Construct full path (property is relative to vault root)
+        SLIDES_FULL_PATH="$VAULT_PATH/$SLIDES_PROPERTY"
+
+        if [ -f "$SLIDES_FULL_PATH" ]; then
+            if [ "$EXTRACT_TEXT" = true ]; then
+                # Extract text from PDF
+                echo -e "${CYAN}Extracting text from PDF slides...${NC}"
+                TEMP_TEXT_FILE=$(mktemp /tmp/qtest-slides-XXXXXX.txt)
+
+                if pdftotext "$SLIDES_FULL_PATH" "$TEMP_TEXT_FILE" 2>/dev/null; then
+                    SLIDES_FILE="$TEMP_TEXT_FILE"
+                    echo -e "${GREEN}✓ Extracted text from:${NC} $(basename "$SLIDES_FULL_PATH")"
+                else
+                    echo -e "${RED}Error: Failed to extract text from PDF${NC}"
+                    rm -f "$TEMP_TEXT_FILE"
+                    TEMP_TEXT_FILE=""
+                fi
+            else
+                SLIDES_FILE="$SLIDES_FULL_PATH"
+                echo -e "${GREEN}Found slides:${NC} $(basename "$SLIDES_FILE")"
+            fi
+        else
+            echo -e "${YELLOW}Warning: Slides referenced in frontmatter but not found:${NC}"
+            echo -e "${YELLOW}  $SLIDES_FULL_PATH${NC}"
+        fi
+    fi
+fi
+
+# Find and extract sample tests
+SAMPLE_TEST_CONTENT=""
+if [ "$MULTI_LECTURE" = true ]; then
+    # Multi-lecture mode: use first lecture's frontmatter or course directory
+    SAMPLE_FILES=()
+    while IFS= read -r file; do
+        SAMPLE_FILES+=("$file")
+    done < <(find_sample_tests "$COURSE_PATH" "${LECTURE_FILES[0]}")
+
+    if [ ${#SAMPLE_FILES[@]} -gt 0 ]; then
+        echo -e "${CYAN}Found sample test(s) for style reference...${NC}"
+        for sample in "${SAMPLE_FILES[@]}"; do
+            echo -e "${GREEN}  - $(basename "$sample")${NC}"
+        done
+        SAMPLE_TEST_CONTENT=$(extract_sample_test_content "${SAMPLE_FILES[@]}")
+    fi
+else
+    # Single lecture mode
+    SAMPLE_FILES=()
+    while IFS= read -r file; do
+        SAMPLE_FILES+=("$file")
+    done < <(find_sample_tests "$COURSE_PATH" "$LECTURE_FILE")
+
+    if [ ${#SAMPLE_FILES[@]} -gt 0 ]; then
+        echo -e "${CYAN}Found sample test(s) for style reference...${NC}"
+        for sample in "${SAMPLE_FILES[@]}"; do
+            echo -e "${GREEN}  - $(basename "$sample")${NC}"
+        done
+        SAMPLE_TEST_CONTENT=$(extract_sample_test_content "${SAMPLE_FILES[@]}")
+    fi
+fi
+
+# Create Tests directory if it doesn't exist
+TESTS_DIR="$COURSE_PATH/Tests"
+mkdir -p "$TESTS_DIR"
+
+# Generate test filename
+DATE=$(date +%Y-%m-%d)
+if [ "$MULTI_LECTURE" = true ]; then
+    # For multiple lectures, list them explicitly (e.g., L1,L2,L5)
+    LECTURE_LIST=$(IFS=,; echo "${LECTURE_NUMS[*]}" | tr -d ' ')
+    TEST_FILE="$TESTS_DIR/Test - ${LECTURE_LIST}.md"
+else
+    TEST_FILE="$TESTS_DIR/Test - ${LECTURE_NAME}.md"
+fi
+
+# Check if test already exists and move to old/ directory
+if [ -f "$TEST_FILE" ]; then
+    OLD_DIR="$TESTS_DIR/old"
+    mkdir -p "$OLD_DIR"
+
+    # Generate timestamp for the old file
+    TIMESTAMP=$(date +%Y-%m-%d_%H-%M-%S)
+    OLD_FILENAME=$(basename "$TEST_FILE" .md)
+    OLD_FILE="$OLD_DIR/${OLD_FILENAME}_${TIMESTAMP}.md"
+
+    mv "$TEST_FILE" "$OLD_FILE"
+    echo -e "${CYAN}Moved existing test to:${NC} old/$(basename "$OLD_FILE")"
+fi
+
+# Create test template
+cat > "$TEST_FILE" << 'TEMPLATE_EOF'
+ Practice Test: [[LECTURE_NAME_PLACEHOLDER]]
+
+**Generated:** DATE_PLACEHOLDER
+
+---
+
+## Questions
+
+[Your generated questions will go here]
+
+---
+
+
+[Your answer key will go here]
+
+
+---
+
+## Self-Assessment
+
+
+**Areas needing review:**
+
+- 
+
+**Questions to ask professor/TA:**
+
+- 
+
+**Notes:**
+
+- 
+
+**Score:**
+/15 =
+TEMPLATE_EOF
+
+# Replace placeholders
+# Build the title string with wiki-links
+if [ "$MULTI_LECTURE" = true ]; then
+    # Multi-lecture mode: join all lecture names with ]], [[
+    TITLE_STRING=""
+    for i in "${!LECTURE_NAMES[@]}"; do
+        if [ $i -eq 0 ]; then
+            TITLE_STRING="${LECTURE_NAMES[$i]}"
+        else
+            TITLE_STRING="${TITLE_STRING}]], [[${LECTURE_NAMES[$i]}"
+        fi
+    done
+else
+    # Single lecture mode
+    TITLE_STRING="$LECTURE_NAME"
+fi
+
+sed -i "s/LECTURE_NAME_PLACEHOLDER/$TITLE_STRING/g" "$TEST_FILE"
+sed -i "s/DATE_PLACEHOLDER/$DATE/g" "$TEST_FILE"
+
+echo -e "${GREEN}✓ Created test file:${NC} $TEST_FILE"
+echo ""
+echo -e "${CYAN}⏳ Generating test...${NC}"
+echo ""
+
+# Parse weaknesses if in weakness mode
+WEAKNESS_INFO=""
+if [ "$WEAKNESS_MODE" = true ]; then
+    echo -e "${CYAN}Analyzing previous tests for weaknesses...${NC}"
+    WEAKNESS_INFO=$(parse_weaknesses "$COURSE_PATH")
+
+    if [ -z "$WEAKNESS_INFO" ]; then
+        echo -e "${YELLOW}No previous test data found in old/ directory${NC}"
+    else
+        echo -e "${GREEN}✓ Found weakness information from previous tests${NC}"
+    fi
+    echo ""
+fi
+
+# Parse previous questions if in novel mode
+PREVIOUS_QUESTIONS=""
+if [ "$NOVEL_MODE" = true ]; then
+    echo -e "${CYAN}Analyzing previous tests to avoid repetition...${NC}"
+    PREVIOUS_QUESTIONS=$(parse_previous_questions "$COURSE_PATH")
+
+    if [ -z "$PREVIOUS_QUESTIONS" ]; then
+        echo -e "${YELLOW}No previous test data found in old/ directory${NC}"
+    else
+        echo -e "${GREEN}✓ Found previous questions from old tests${NC}"
+    fi
+    echo ""
+fi
+
+# Build the prompt for Claude Code
+if [ "$MULTI_LECTURE" = true ]; then
+    PROMPT="I just ran qtest with multiple lectures. Please generate a comprehensive practice test covering these lectures.
+
+Lectures:"
+    for LEC_FILE in "${LECTURE_FILES[@]}"; do
+        PROMPT+="
+- $LEC_FILE"
+    done
+
+    if [ ${#SLIDES_FILES[@]} -gt 0 ]; then
+        PROMPT+="
+
+Slides:"
+        for SLIDE_FILE in "${SLIDES_FILES[@]}"; do
+            PROMPT+="
+- $SLIDE_FILE"
+        done
+    fi
+
+    PROMPT+="
+
+Test file: $TEST_FILE"
+
+    if [ ! -z "$SCOPE_CONSTRAINT" ]; then
+        PROMPT+="
+
+IMPORTANT SCOPE CONSTRAINT: $SCOPE_CONSTRAINT"
+    fi
+
+    if [ ! -z "$SAMPLE_TEST_CONTENT" ]; then
+        PROMPT+="
+
+SAMPLE TEST STYLE REFERENCE:
+The following are example questions from actual exams/tests for this course. Use these as a reference for the STYLE, DIFFICULTY, and PERSPECTIVE of questions to generate.
+
+$SAMPLE_TEST_CONTENT
+
+IMPORTANT: Match the question style demonstrated above. Pay close attention to:
+- The level of conceptual depth and meta-analysis required
+- How concepts are compared, connected, and applied
+- The complexity and application-oriented nature of questions
+- Question phrasing, format, and difficulty level
+- Whether questions test memorization vs. deep understanding vs. novel application
+
+Generate questions that would fit naturally alongside these sample questions in terms of difficulty and style."
+    fi
+
+    if [ ! -z "$WEAKNESS_INFO" ]; then
+        PROMPT+="
+
+WEAKNESS-FOCUSED MODE - Previous test analysis:
+$WEAKNESS_INFO
+IMPORTANT: Focus heavily on these weak areas. Generate questions that test understanding of these specific topics and concepts that were previously missed or noted for review."
+    fi
+
+    if [ ! -z "$PREVIOUS_QUESTIONS" ]; then
+        PROMPT+="
+
+NOVEL QUESTIONS MODE - Previous test questions to AVOID:
+$PREVIOUS_QUESTIONS
+IMPORTANT: Generate questions that cover DIFFERENT concepts, topics, and specific details than the previous questions above. Your goal is to comprehensively test the student on ALL material from the slides/notes by asking about topics and concepts NOT covered in previous tests. Avoid asking similar questions or questions about the same specific concepts."
+    fi
+
+    PROMPT+="
+
+Please:
+1. Read all the lecture notes"
+
+    if [ ${#SLIDES_FILES[@]} -gt 0 ]; then
+        PROMPT+=" and slides PDFs"
+    fi
+
+    PROMPT+="
+2. Generate 10-15 test questions with varied difficulty (easy, medium, hard)
+3. Include multiple choice, scenario problems, short answer, true/false, and application problems (mixed together + of the format: 1) <question>\n<nothing if short answer/a)if mc/True/False if T/F question>\n\n 2).. etc)
+4. IMPORTANT: Include at least 2 questions that relate to higher-level similarities, connections, or applications across multiple lectures
+5. Create a detailed answer key with explanations"
+
+    if [ ${#SLIDES_FILES[@]} -gt 0 ]; then
+        PROMPT+="
+6. Focus on concepts from the slides that might not be in the notes"
+    fi
+
+    PROMPT+="
+7. Update the test file by replacing the placeholder sections and separate the questions with three newlines between then so a person can write their answer."
+
+else
+    # Single lecture mode (original behavior)
+    PROMPT="I just ran qtest. Please generate a comprehensive practice test for this lecture.
+
+Lecture: $LECTURE_FILE"
+
+    if [ ! -z "$SLIDES_FILE" ]; then
+        PROMPT+="
+Slides: $SLIDES_FILE"
+    fi
+
+    PROMPT+="
+Test file: $TEST_FILE"
+
+    if [ ! -z "$SCOPE_CONSTRAINT" ]; then
+        PROMPT+="
+
+IMPORTANT SCOPE CONSTRAINT: $SCOPE_CONSTRAINT"
+    fi
+
+    if [ ! -z "$SAMPLE_TEST_CONTENT" ]; then
+        PROMPT+="
+
+SAMPLE TEST STYLE REFERENCE:
+The following are example questions from actual exams/tests for this course. Use these as a reference for the STYLE, DIFFICULTY, and PERSPECTIVE of questions to generate.
+
+$SAMPLE_TEST_CONTENT
+
+IMPORTANT: Match the question style demonstrated above. Pay close attention to:
+- The level of conceptual depth and meta-analysis required
+- How concepts are compared, connected, and applied
+- The complexity and application-oriented nature of questions
+- Question phrasing, format, and difficulty level
+- Whether questions test memorization vs. deep understanding vs. novel application
+
+Generate questions that would fit naturally alongside these sample questions in terms of difficulty and style."
+    fi
+
+    if [ ! -z "$WEAKNESS_INFO" ]; then
+        PROMPT+="
+
+WEAKNESS-FOCUSED MODE - Previous test analysis:
+$WEAKNESS_INFO
+IMPORTANT: Focus heavily on these weak areas. Generate questions that test understanding of these specific topics and concepts that were previously missed or noted for review."
+    fi
+
+    if [ ! -z "$PREVIOUS_QUESTIONS" ]; then
+        PROMPT+="
+
+NOVEL QUESTIONS MODE - Previous test questions to AVOID:
+$PREVIOUS_QUESTIONS
+IMPORTANT: Generate questions that cover DIFFERENT concepts, topics, and specific details than the previous questions above. Your goal is to comprehensively test the student on ALL material from the slides/notes by asking about topics and concepts NOT covered in previous tests. Avoid asking similar questions or questions about the same specific concepts."
+    fi
+
+    PROMPT+="
+
+Please:
+1. Read the lecture notes"
+
+    if [ ! -z "$SLIDES_FILE" ]; then
+        PROMPT+=" and slides PDF"
+    fi
+
+    PROMPT+="
+2. Generate 10-15 test questions with varied difficulty (easy, medium, hard)
+3. Include multiple choice, scenario problems, short answer, true/false, and application problems (mixed together + of the format: 1) <question>\n<nothing if short answer/a)if mc/True/False if T/F question>\n\n 2).. etc)
+4. Create a detailed answer key with explanations"
+
+    if [ ! -z "$SLIDES_FILE" ]; then
+        PROMPT+="
+5. Focus on concepts from the slides that might not be in the notes"
+    fi
+
+    PROMPT+="
+6. Update the test file by replacing the placeholder sections and separate the questions with three newlines between then so a person can write their answer."
+fi
+
+# Check if claude CLI is available
+if command -v claude &> /dev/null; then
+    # Run claude with permission bypass for automated test generation
+    if [ "$THINK_MODE" = true ]; then
+        # Enable extended thinking with 10K token budget
+        MAX_THINKING_TOKENS=10000 echo "$PROMPT" | claude --permission-mode bypassPermissions --print
+    else
+        echo "$PROMPT" | claude --permission-mode bypassPermissions --print
+    fi
+
+    echo ""
+    echo -e "${GREEN}✓ Test generation complete!${NC}"
+    echo -e "${CYAN}Test file:${NC} $TEST_FILE"
+else
+    echo -e "${RED}Error: claude CLI not found${NC}"
+    echo "Please install Claude Code CLI"
+    # Cleanup temp files before exit
+    if [ "$MULTI_LECTURE" = true ]; then
+        for TEMP_FILE in "${TEMP_TEXT_FILES[@]}"; do
+            rm -f "$TEMP_FILE"
+        done
+    else
+        [ ! -z "$TEMP_TEXT_FILE" ] && rm -f "$TEMP_TEXT_FILE"
+    fi
+    exit 1
+fi
+
+# Cleanup temporary text files if they were created
+if [ "$MULTI_LECTURE" = true ]; then
+    if [ ${#TEMP_TEXT_FILES[@]} -gt 0 ]; then
+        for TEMP_FILE in "${TEMP_TEXT_FILES[@]}"; do
+            rm -f "$TEMP_FILE"
+        done
+        echo -e "${CYAN}Cleaned up temporary files${NC}"
+    fi
+else
+    if [ ! -z "$TEMP_TEXT_FILE" ]; then
+        rm -f "$TEMP_TEXT_FILE"
+        echo -e "${CYAN}Cleaned up temporary files${NC}"
+    fi
+fi
+
+echo ""

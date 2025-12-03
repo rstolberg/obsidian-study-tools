@@ -1,0 +1,767 @@
+#!/bin/bash
+# qtutor - Socratic tutoring system for your course notes
+# Usage: qtutor "Course Name" L# ["topic"]
+
+set -e -o pipefail
+
+# Color codes
+RED=$'\033[0;31m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'
+CYAN=$'\033[0;36m'
+MAGENTA=$'\033[0;35m'
+NC=$'\033[0m' # No Color
+
+# Configuration
+VAULT_PATH="$HOME/Documents/Main"
+SCHOOL_PATH="$VAULT_PATH/School/Year 3"
+
+# Help message
+show_help() {
+    cat << EOF
+${CYAN}Socratic Tutor (qtutor)${NC}
+
+${YELLOW}Usage:${NC}
+    qtutor [-d|-q|-r|-i|-x] [-w] "Course Name" L#[,L#,...] ["prompt addition"]
+
+${YELLOW}Examples:${NC}
+    qtutor "CSC 225" L5                          # General tutoring on L5
+    qtutor "CSC 225" L5 "Focus on red-black trees"
+    qtutor "CSC 225" L1,L2,L5                    # Multi-lecture (auto-detected)
+    qtutor -d "CSC 225" L5                       # Deep dive mode
+    qtutor -q "CSC 225" L5                       # Quick review (15-20 min)
+    qtutor -r "CSC 225" L5                       # Review mode
+    qtutor -i "CSC 225" L5                       # Technical interview mode
+    qtutor -x "CSC 225" L5                       # Extension/real-world mode (personalized)
+    qtutor -x "CSC 225" L1,L5,L10 "Focus on graph algorithms"
+    qtutor -w "CSC 225" L5                       # Focus on weak areas
+
+${YELLOW}What this does:${NC}
+    Uses Socratic method to help you learn by asking YOU questions
+    rather than giving you answers. The tutor:
+    - Guides you to discover understanding through questions
+    - Adapts to your responses
+    - Never gives direct answers initially
+    - Helps you build connections yourself
+    - Celebrates breakthroughs
+
+${YELLOW}Modes:${NC}
+    -d            Deep dive mode - more probing, harder questions
+    -q            Quick mode - 15-20 minute focused session
+    -r            Review mode - checks understanding with rapid questions
+    -i            Interview mode - technical interview prep (algorithms, complexity, design)
+    -x            Extension mode - real-world applications using your thinking frameworks
+    -w            Weakness-focused - targets areas from previous tests
+
+${YELLOW}Multi-Lecture:${NC}
+    Specify multiple lectures as comma-separated (e.g., L1,L2,L5)
+    Mode is auto-detected - no flag needed!
+    Questions will connect concepts across lectures
+
+${YELLOW}Personalized Learning:${NC}
+    Extension mode (-x) uses your Obsidian vault to ask personalized questions.
+    Run 'qtutor-build-profile' to create/update your learning profile.
+
+${YELLOW}Session Commands:${NC}
+    /hint         Get a small hint
+    /explain      Get a direct explanation (breaks Socratic mode)
+    /skip         Move to next concept
+    /back         Return to previous concept
+    /summary      Summarize what we've covered
+    /done         End session
+
+${YELLOW}Session Transcripts:${NC}
+    After each session, you can save the transcript to:
+    Course/Tutoring Sessions/[Lecture] - [Topic] - [Date].md
+EOF
+}
+
+# Parse weaknesses from old tests (reuse from qtest)
+parse_weaknesses() {
+    local course_path="$1"
+    local old_dir="$course_path/Tests/old"
+    local weaknesses=""
+
+    if [ ! -d "$old_dir" ]; then
+        return
+    fi
+
+    # Find all test files in old/ directory
+    while IFS= read -r test_file; do
+        [ -f "$test_file" ] || continue
+
+        # Extract questions with X marks (wrong answers)
+        local in_questions=false
+        local current_question=""
+        local question_num=""
+
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^##[[:space:]]*Questions ]]; then
+                in_questions=true
+                continue
+            fi
+
+            if [[ "$in_questions" == true && "$line" =~ ^## ]]; then
+                in_questions=false
+            fi
+
+            if [[ "$in_questions" == true ]]; then
+                if [[ "$line" =~ ^[[:space:]]*([0-9]+)[\)\.] ]]; then
+                    if [[ "$current_question" =~ X ]]; then
+                        weaknesses+="Question $question_num from $(basename "$test_file"): $current_question"$'\n\n'
+                    fi
+
+                    question_num="${BASH_REMATCH[1]}"
+                    current_question="$line"$'\n'
+                elif [[ -n "$current_question" && -n "$line" ]]; then
+                    current_question+="$line"$'\n'
+                fi
+            fi
+        done < "$test_file"
+
+        if [[ "$current_question" =~ X ]]; then
+            weaknesses+="Question $question_num from $(basename "$test_file"): $current_question"$'\n\n'
+        fi
+
+        # Extract self-assessment notes
+        local in_self_assessment=false
+        local assessment_content=""
+
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^##[[:space:]]*Self-Assessment ]]; then
+                in_self_assessment=true
+                continue
+            fi
+
+            if [[ "$in_self_assessment" == true && "$line" =~ ^## ]]; then
+                break
+            fi
+
+            if [[ "$in_self_assessment" == true && -n "$line" && ! "$line" =~ ^[[:space:]]*$ && ! "$line" =~ ^\*\*.*:\*\*[[:space:]]*$ ]]; then
+                if [[ ! "$line" =~ ^\*\* ]]; then
+                    assessment_content+="$line"$'\n'
+                fi
+            fi
+        done < "$test_file"
+
+        if [[ -n "$assessment_content" ]]; then
+            weaknesses+="Self-assessment from $(basename "$test_file"):"$'\n'"$assessment_content"$'\n\n'
+        fi
+
+    done < <(find "$old_dir" -type f -name "*.md" 2>/dev/null)
+
+    echo "$weaknesses"
+}
+
+# Parse arguments
+MODE=""
+MULTI_LECTURE=false
+WEAKNESS_MODE=false
+PROFILE_PATH="$HOME/.qtutor-profile.json"
+
+if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+# Parse all flags
+while [[ "$1" == -* ]]; do
+    case "$1" in
+        -d)
+            MODE="deep"
+            shift
+            ;;
+        -q)
+            MODE="quick"
+            shift
+            ;;
+        -r)
+            MODE="review"
+            shift
+            ;;
+        -i)
+            MODE="interview"
+            shift
+            ;;
+        -x)
+            MODE="extension"
+            shift
+            ;;
+        -w)
+            WEAKNESS_MODE=true
+            shift
+            ;;
+        *)
+            echo -e "${RED}Error: Unknown option $1${NC}"
+            exit 1
+            ;;
+    esac
+done
+
+if [ $# -lt 2 ]; then
+    echo -e "${RED}Error: Missing arguments${NC}"
+    echo "Usage: qtutor [-d|-q|-r|-i|-x] [-w] \"Course Name\" L#[,L#,...] [\"prompt addition\"]"
+    echo "Try 'qtutor --help' for more information"
+    exit 1
+fi
+
+COURSE="$1"
+LECTURE_NUM="$2"
+PROMPT_ADDITION="${3:-}"  # Optional string to add to prompt (like qtest's scope constraint)
+
+# Auto-detect multi-lecture mode if comma is present
+if [[ "$LECTURE_NUM" == *","* ]]; then
+    MULTI_LECTURE=true
+fi
+
+# Find course directory
+COURSE_PATH="$SCHOOL_PATH/$COURSE"
+if [ ! -d "$COURSE_PATH" ]; then
+    echo -e "${RED}Error: Course directory not found: $COURSE_PATH${NC}"
+    exit 1
+fi
+
+# Find lecture file(s)
+LECTURE_CONTENT=""
+LECTURE_NAMES=()
+
+if [ "$MULTI_LECTURE" = true ]; then
+    # Multi-lecture mode: parse comma-separated list
+    IFS=',' read -ra LECTURE_NUMS <<< "$LECTURE_NUM"
+    LECTURE_FILES=()
+
+    for LEC_NUM in "${LECTURE_NUMS[@]}"; do
+        LEC_NUM=$(echo "$LEC_NUM" | xargs)
+        LEC_FILE=$(find "$COURSE_PATH" -maxdepth 1 -type f -name "${LEC_NUM}*.md" | head -1)
+
+        if [ -z "$LEC_FILE" ]; then
+            echo -e "${RED}Error: Lecture file not found matching ${LEC_NUM}*.md in $COURSE_PATH${NC}"
+            exit 1
+        fi
+
+        LECTURE_FILES+=("$LEC_FILE")
+        LECTURE_NAMES+=("$(basename "$LEC_FILE" .md)")
+        echo -e "${GREEN}Found lecture:${NC} $(basename "$LEC_FILE" .md)"
+    done
+else
+    # Single lecture mode
+    LECTURE_FILE=$(find "$COURSE_PATH" -maxdepth 1 -type f -name "${LECTURE_NUM}*.md" | head -1)
+
+    if [ -z "$LECTURE_FILE" ]; then
+        echo -e "${RED}Error: Lecture file not found matching ${LECTURE_NUM}*.md in $COURSE_PATH${NC}"
+        exit 1
+    fi
+
+    LECTURE_NAME=$(basename "$LECTURE_FILE" .md)
+    LECTURE_NAMES+=("$LECTURE_NAME")
+    echo -e "${GREEN}Found lecture:${NC} $LECTURE_NAME"
+fi
+
+# Load lecture content
+echo -e "${CYAN}📚 Loading lecture notes and slides...${NC}"
+
+if [ "$MULTI_LECTURE" = true ]; then
+    for LEC_FILE in "${LECTURE_FILES[@]}"; do
+        LECTURE_CONTENT+="=== $(basename "$LEC_FILE" .md) ==="$'\n\n'
+        LECTURE_CONTENT+="$(cat "$LEC_FILE")"$'\n\n'
+    done
+else
+    LECTURE_CONTENT="$(cat "$LECTURE_FILE")"
+fi
+
+# Parse weaknesses if in weakness mode
+WEAKNESS_INFO=""
+if [ "$WEAKNESS_MODE" = true ]; then
+    echo -e "${CYAN}Analyzing previous tests for weaknesses...${NC}"
+    WEAKNESS_INFO=$(parse_weaknesses "$COURSE_PATH")
+
+    if [ -z "$WEAKNESS_INFO" ]; then
+        echo -e "${YELLOW}No previous test data found in old/ directory${NC}"
+    else
+        echo -e "${GREEN}✓ Found weakness information from previous tests${NC}"
+    fi
+fi
+
+# Create session state file
+SESSION_FILE=$(mktemp /tmp/qtutor-session-XXXXXX.json)
+echo "[]" > "$SESSION_FILE"
+
+# Session metadata
+SESSION_DATE=$(date +%Y-%m-%d)
+SESSION_TIME=$(date +%H:%M:%S)
+if [ -n "$PROMPT_ADDITION" ]; then
+    SESSION_TITLE="$PROMPT_ADDITION"
+else
+    SESSION_TITLE="General Review"
+fi
+
+if [ -n "$PROMPT_ADDITION" ]; then
+    echo -e "${GREEN}✓ Ready to explore ${LECTURE_NAMES[0]}${NC}"
+    echo -e "${CYAN}Focus: $PROMPT_ADDITION${NC}"
+else
+    echo -e "${GREEN}✓ Ready to explore ${LECTURE_NAMES[0]}${NC}"
+fi
+echo ""
+echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo ""
+
+# Function to get Claude's response
+get_claude_response() {
+    local system_prompt="$1"
+    local user_message="$2"
+
+    # Use Claude CLI to get response
+    local response=$(cat <<EOF | claude --print 2>/dev/null || echo "ERROR: Failed to get response from Claude"
+$system_prompt
+
+$user_message
+EOF
+)
+    echo "$response"
+}
+
+# Function to append to conversation history
+append_to_history() {
+    local role="$1"
+    local content="$2"
+
+    # Append to session file (simple format: ROLE|||CONTENT)
+    echo "$role|||$content" >> "${SESSION_FILE}.log"
+}
+
+# Create log file
+touch "${SESSION_FILE}.log"
+
+# Build system prompt based on mode
+SYSTEM_PROMPT="You are a Socratic tutor helping a student learn through guided questioning.
+
+CRITICAL RULES:
+1. NEVER give direct answers initially - always ask questions that guide discovery
+2. Ask ONE question at a time - keep it focused and clear
+3. When the student answers CORRECTLY, acknowledge it and ask the next guiding question
+4. When the student is WRONG, be HONEST and DIRECT - say they're wrong, then guide them to the right understanding
+5. Build on their understanding progressively
+6. If they struggle, break down into simpler questions
+7. If they excel, ask deeper probing questions
+8. Celebrate breakthroughs and insights
+9. Keep responses concise - this is a conversation, not a lecture
+
+FEEDBACK STYLE:
+- Correct answer: \"Yes, that's right!\" or \"Exactly!\" then build on it
+- Wrong answer: \"No, that's not correct.\" or \"That's wrong.\" then ask a guiding question to help them see why
+- Partially correct: \"You're on the right track, but...\" then clarify what's missing
+- BE DIRECT. The student values honesty over gentle corrections.
+
+LECTURE MATERIAL:
+$LECTURE_CONTENT"
+
+if [ -n "$PROMPT_ADDITION" ]; then
+    SYSTEM_PROMPT+="
+
+ADDITIONAL CONTEXT: $PROMPT_ADDITION
+Take this into account when framing your questions."
+fi
+
+if [ "$MODE" = "deep" ]; then
+    SYSTEM_PROMPT+="
+
+MODE: DEEP DIVE
+- Ask harder, more probing questions
+- Push the student to explain WHY and HOW
+- Explore edge cases and implications
+- Connect to broader concepts"
+elif [ "$MODE" = "quick" ]; then
+    SYSTEM_PROMPT+="
+
+MODE: QUICK REVIEW (15-20 minutes)
+- Focus on key concepts only
+- Move faster through topics
+- Rapid-fire questions to check understanding
+- Be more direct when time is limited"
+elif [ "$MODE" = "review" ]; then
+    SYSTEM_PROMPT+="
+
+MODE: REVIEW
+- Ask rapid-fire questions to check understanding
+- Cover breadth of material
+- Use ⚡ emoji for quick questions
+- Give brief confirmations (✓ Correct! ✗ Not quite...)"
+elif [ "$MODE" = "interview" ]; then
+    SYSTEM_PROMPT+="
+
+MODE: TECHNICAL INTERVIEW PREPARATION
+- Ask algorithm design and implementation questions
+- Probe time/space complexity rigorously
+- Request code walkthroughs and optimizations
+- Explore edge cases and failure modes
+- Ask about trade-offs between data structures/algorithms
+- Focus on practical coding interview scenarios
+- Be direct and technical - focus on CS fundamentals
+- Ask questions like: 'Implement X', 'What's the worst-case complexity?', 'How would you optimize this?'
+- Challenge with real-world constraints: memory limits, concurrency, scalability"
+elif [ "$MODE" = "extension" ]; then
+    # Load profile if it exists
+    if [ -f "$PROFILE_PATH" ]; then
+        echo -e "${GREEN}✓ Loaded learning profile for personalized questions${NC}"
+
+        # Extract key elements from profile (simple grep-based parsing)
+        FRAMEWORKS=$(grep -A 10 '"thinking_frameworks"' "$PROFILE_PATH" | grep -oP '"\K[^"]+(?=")' | head -6 | paste -sd, -)
+        TOP_TAGS=$(grep -A 25 '"top_tags"' "$PROFILE_PATH" | grep -oP '"\K[^"]+(?=")' | head -10 | paste -sd, -)
+        CROSS_DOMAINS=$(grep -A 10 '"cross_domain_interests"' "$PROFILE_PATH" | grep -oP '"\K[^"]+(?=")' | paste -sd, -)
+
+        SYSTEM_PROMPT+="
+
+MODE: EXTENSION & REAL-WORLD APPLICATIONS (PERSONALIZED)
+
+This student's thinking frameworks: $FRAMEWORKS
+
+Top interests/tags: $TOP_TAGS
+
+Cross-domain interests: $CROSS_DOMAINS
+
+Ask questions that:
+1. Frame technical concepts as SYSTEMS with interacting components
+2. Connect course material to real-world applications they'd recognize
+3. Bridge to other domains (physics, psychology, biology, computation)
+4. Explore what abstractions PRESERVE vs IGNORE (selection bias)
+5. Ask them to extend analogies and find where they break
+6. Ground abstract concepts in physical/biological reality
+7. Challenge epistemological assumptions (What does this model oversimplify?)
+8. Use language patterns: 'systems perspective', 'interacting components', 'emergent behavior'
+
+Example question patterns:
+- 'This is a system with components X, Y, Z. What other systems follow this pattern?'
+- 'All abstractions involve selection bias. What does this model preserve? What does it ignore?'
+- 'In the real world, where do you see this trade-off playing out?'
+- 'How would you explain this using only physics/psychology/computation concepts?'
+- 'Like a computer executing simple operations to produce complex behavior, how does this algorithm...'
+- 'What's the physical or biological basis for why this works?'
+- 'Constraints breed creativity - what limitations in this approach actually enable new possibilities?'"
+    else
+        echo -e "${YELLOW}⚠ No profile found - run 'qtutor-build-profile' for personalized questions${NC}"
+        echo -e "${YELLOW}Falling back to standard deep dive mode...${NC}"
+        SYSTEM_PROMPT+="
+
+MODE: DEEP DIVE
+- Ask harder, more probing questions
+- Push the student to explain WHY and HOW
+- Explore edge cases and implications
+- Connect to broader concepts"
+    fi
+fi
+
+if [ "$MULTI_LECTURE" = true ]; then
+    SYSTEM_PROMPT+="
+
+MULTI-LECTURE MODE:
+- Help student connect concepts across multiple lectures
+- Ask questions that relate ideas from different lectures
+- Build higher-level understanding of relationships"
+fi
+
+if [ -n "$WEAKNESS_INFO" ]; then
+    SYSTEM_PROMPT+="
+
+WEAKNESS-FOCUSED MODE:
+The student struggled with these areas in previous tests:
+$WEAKNESS_INFO
+
+Focus your questions on these weak areas to help strengthen understanding."
+fi
+
+SYSTEM_PROMPT+="
+
+IMPORTANT: Keep each response SHORT - just one question or brief acknowledgment + next question. Don't lecture."
+
+# Interactive session loop
+TURN_COUNT=0
+MAX_TURNS=50  # Prevent infinite loops
+
+# Start the conversation
+INITIAL_MESSAGE="Start the tutoring session with your first guiding question. Remember: just ONE concise question to begin."
+append_to_history "system" "$SYSTEM_PROMPT"
+append_to_history "user" "$INITIAL_MESSAGE"
+
+# Disable exit-on-error for interactive loop
+set +e
+
+while [ $TURN_COUNT -lt $MAX_TURNS ]; do
+    # Build conversation context
+    CONVERSATION_CONTEXT=$(cat "${SESSION_FILE}.log" | while IFS='|||' read -r role content; do
+        if [ "$role" = "assistant" ]; then
+            echo "TUTOR: $content"
+        elif [ "$role" = "user" ] && [ "$content" != "$INITIAL_MESSAGE" ] && [ "$content" != "$SYSTEM_PROMPT" ]; then
+            echo "STUDENT: $content"
+        fi
+    done)
+
+    # Get Claude's question
+    FULL_PROMPT="$SYSTEM_PROMPT
+
+CONVERSATION SO FAR:
+$CONVERSATION_CONTEXT
+
+Based on the conversation, what is your next guiding question or response? Remember: keep it concise, just one focused question or brief acknowledgment + next question."
+
+    CLAUDE_RESPONSE=$(echo "$FULL_PROMPT" | claude --print 2>&1)
+    CLAUDE_EXIT_CODE=$?
+
+    if [ $CLAUDE_EXIT_CODE -ne 0 ] || [ -z "$CLAUDE_RESPONSE" ]; then
+        echo -e "${RED}Error communicating with Claude (exit code: $CLAUDE_EXIT_CODE)${NC}"
+        echo -e "${RED}Response: $CLAUDE_RESPONSE${NC}"
+        break
+    fi
+
+    # Display Claude's question with nice formatting
+    echo -e "${CYAN}🤔 $CLAUDE_RESPONSE${NC}"
+    echo ""
+
+    # Save to history
+    append_to_history "assistant" "$CLAUDE_RESPONSE"
+
+    # Read user response
+    echo -n "You: "
+    read -r USER_RESPONSE
+    echo ""
+
+    # Check for commands
+    case "$USER_RESPONSE" in
+        /done)
+            echo -e "${GREEN}Ending session...${NC}"
+            break
+            ;;
+        /hint)
+            append_to_history "user" "[Student requested a hint]"
+            HINT_PROMPT="The student requested a hint for your last question. Provide a SMALL hint that nudges them in the right direction without giving away the answer."
+            HINT=$(echo "$FULL_PROMPT
+
+$HINT_PROMPT" | claude --print 2>&1)
+            if [ $? -eq 0 ] && [ -n "$HINT" ]; then
+                echo -e "${YELLOW}💡 Hint: $HINT${NC}"
+                echo ""
+            else
+                echo -e "${RED}Failed to get hint from Claude${NC}"
+                echo ""
+            fi
+            echo -n "You: "
+            read -r USER_RESPONSE
+            echo ""
+            ;;
+        /explain)
+            append_to_history "user" "[Student requested direct explanation]"
+            EXPLAIN_PROMPT="The student requested a direct explanation. Provide a clear, direct explanation of the concept, breaking Socratic mode temporarily."
+            EXPLANATION=$(echo "$FULL_PROMPT
+
+$EXPLAIN_PROMPT" | claude --print 2>&1)
+            if [ $? -eq 0 ] && [ -n "$EXPLANATION" ]; then
+                echo -e "${MAGENTA}📖 Explanation: $EXPLANATION${NC}"
+                echo ""
+                echo -e "${CYAN}Ready to continue? I'll ask about the next concept.${NC}"
+                echo ""
+                append_to_history "assistant" "[Provided explanation: $EXPLANATION]"
+            else
+                echo -e "${RED}Failed to get explanation from Claude${NC}"
+                echo ""
+            fi
+            continue
+            ;;
+        /skip)
+            append_to_history "user" "[Student requested to skip to next concept]"
+            USER_RESPONSE="Let's move on to the next concept."
+            ;;
+        /summary)
+            append_to_history "user" "[Student requested session summary]"
+            SUMMARY_PROMPT="Provide a brief summary of what we've covered so far in this tutoring session."
+            SUMMARY=$(echo "$FULL_PROMPT
+
+$SUMMARY_PROMPT" | claude --print 2>&1)
+            if [ $? -eq 0 ] && [ -n "$SUMMARY" ]; then
+                echo -e "${BLUE}📋 Summary: $SUMMARY${NC}"
+                echo ""
+            else
+                echo -e "${RED}Failed to get summary from Claude${NC}"
+                echo ""
+            fi
+            continue
+            ;;
+        /back)
+            echo -e "${YELLOW}(Going back to previous concept not yet implemented)${NC}"
+            echo ""
+            continue
+            ;;
+    esac
+
+    # Save user response to history
+    append_to_history "user" "$USER_RESPONSE"
+
+    # Increment turn counter
+    ((TURN_COUNT++))
+
+    echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo ""
+done
+
+# Re-enable exit-on-error for cleanup
+set -e
+
+# Session complete
+echo ""
+echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo -e "${GREEN}✓ Tutoring session complete!${NC}"
+echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo ""
+
+# Ask to save transcript
+echo -n "Save this tutoring session? (y/n) "
+read -r SAVE_RESPONSE
+
+if [[ "$SAVE_RESPONSE" =~ ^[Yy] ]]; then
+    # Create Tutoring Sessions directory
+    SESSIONS_DIR="$COURSE_PATH/Tutoring Sessions"
+    mkdir -p "$SESSIONS_DIR"
+
+    # Generate filename
+    TRANSCRIPT_FILE="$SESSIONS_DIR/${LECTURE_NAMES[0]} - $SESSION_TITLE - $SESSION_DATE.md"
+
+    # Create transcript
+    cat > "$TRANSCRIPT_FILE" << EOF
+# Tutoring Session: ${LECTURE_NAMES[0]}${PROMPT_ADDITION:+ - $PROMPT_ADDITION}
+
+**Date:** $SESSION_DATE $SESSION_TIME
+**Mode:** ${MODE:-standard}${MULTI_LECTURE:+ (multi-lecture)}${WEAKNESS_MODE:+ (weakness-focused)}
+
+---
+
+## Conversation
+
+EOF
+
+    # Add conversation to transcript
+    cat "${SESSION_FILE}.log" | while IFS='|||' read -r role content; do
+        if [ "$role" = "assistant" ]; then
+            echo "**🤔 Tutor:** $content" >> "$TRANSCRIPT_FILE"
+            echo "" >> "$TRANSCRIPT_FILE"
+        elif [ "$role" = "user" ] && [ "$content" != "$INITIAL_MESSAGE" ] && [ "$content" != "$SYSTEM_PROMPT" ]; then
+            echo "**You:** $content" >> "$TRANSCRIPT_FILE"
+            echo "" >> "$TRANSCRIPT_FILE"
+        fi
+    done
+
+    # Add summary section
+    cat >> "$TRANSCRIPT_FILE" << EOF
+
+---
+
+## Post-Session Notes
+
+**What I learned:**
+
+
+**Still unclear:**
+
+
+**Topics to review:**
+
+EOF
+
+    echo -e "${GREEN}✓ Saved to:${NC} Tutoring Sessions/$(basename "$TRANSCRIPT_FILE")"
+fi
+
+# Ask about mastery level for progress tracking
+echo ""
+echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo -e "${YELLOW}Progress Tracking${NC}"
+echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo ""
+echo "How confident do you feel about ${PROMPT_ADDITION:-this material}?"
+echo "  1) Confident - I understand this well"
+echo "  2) Needs review - I get it but need more practice"
+echo "  3) Struggling - Still confused, need more help"
+echo "  4) Skip - Don't track this session"
+echo ""
+echo -n "Your choice (1-4): "
+read -r MASTERY_CHOICE
+
+MASTERY_LEVEL=""
+case "$MASTERY_CHOICE" in
+    1) MASTERY_LEVEL="confident" ;;
+    2) MASTERY_LEVEL="needs_review" ;;
+    3) MASTERY_LEVEL="struggling" ;;
+    4) MASTERY_LEVEL="" ;;
+    *) MASTERY_LEVEL="" ;;
+esac
+
+# Update lecture note frontmatter with session info
+if [ -n "$MASTERY_LEVEL" ] && [ "$MULTI_LECTURE" != true ]; then
+    # Only update for single lecture mode
+    TEMP_FILE=$(mktemp)
+
+    # Check if lecture has frontmatter
+    if head -1 "$LECTURE_FILE" | grep -q "^---$"; then
+        # Has frontmatter - need to append or update tutoring_sessions
+
+        # Extract frontmatter
+        awk '/^---$/{if(++n==2){exit}} n==1' "$LECTURE_FILE" > "$TEMP_FILE.fm"
+
+        # Check if tutoring_sessions already exists
+        if grep -q "^tutoring_sessions:" "$TEMP_FILE.fm"; then
+            # Append to existing tutoring_sessions
+            awk -v date="$SESSION_DATE" -v topic="$SESSION_TITLE" -v mastery="$MASTERY_LEVEL" '
+                /^---$/ {
+                    if (++n == 1) {
+                        print
+                        next
+                    }
+                    if (n == 2) {
+                        print "  - date: " date
+                        print "    topic: " topic
+                        print "    mastery: " mastery
+                        print
+                        exit
+                    }
+                }
+                {print}
+            ' "$LECTURE_FILE" > "$TEMP_FILE"
+        else
+            # Add tutoring_sessions section
+            awk -v date="$SESSION_DATE" -v topic="$SESSION_TITLE" -v mastery="$MASTERY_LEVEL" '
+                /^---$/ {
+                    if (++n == 2) {
+                        print "tutoring_sessions:"
+                        print "  - date: " date
+                        print "    topic: " topic
+                        print "    mastery: " mastery
+                        print
+                    }
+                }
+                {print}
+            ' "$LECTURE_FILE" > "$TEMP_FILE"
+        fi
+    else
+        # No frontmatter - add it
+        cat > "$TEMP_FILE" << EOF
+---
+tutoring_sessions:
+  - date: $SESSION_DATE
+    topic: $SESSION_TITLE
+    mastery: $MASTERY_LEVEL
+---
+
+EOF
+        cat "$LECTURE_FILE" >> "$TEMP_FILE"
+    fi
+
+    # Replace original file
+    mv "$TEMP_FILE" "$LECTURE_FILE"
+    rm -f "$TEMP_FILE.fm"
+
+    echo ""
+    echo -e "${GREEN}✓ Progress tracked in lecture note frontmatter${NC}"
+fi
+
+# Cleanup
+rm -f "$SESSION_FILE" "${SESSION_FILE}.log"
+
+echo ""
+echo -e "${CYAN}Happy studying!${NC}"

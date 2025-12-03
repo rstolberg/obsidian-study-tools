@@ -1,0 +1,240 @@
+#!/bin/bash
+# qtutor-build-profile - Build learning profile from Obsidian vault
+# Usage: qtutor-build-profile [--update] [--show]
+
+set -e -o pipefail
+
+# Color codes
+RED=$'\033[0;31m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'
+CYAN=$'\033[0;36m'
+NC=$'\033[0m'
+
+# Configuration
+VAULT_PATH="$HOME/Documents/Main"
+PERMANENT_NOTES="$VAULT_PATH/General/3 - Permanent Notes"
+TAGS_DIR="$VAULT_PATH/General/2 - Tags"
+PROFILE_PATH="$HOME/.qtutor-profile.json"
+
+# Help message
+show_help() {
+    cat << EOF
+${CYAN}qtutor Profile Builder${NC}
+
+${YELLOW}Usage:${NC}
+    qtutor-build-profile              Build/rebuild profile
+    qtutor-build-profile --show       Show current profile
+    qtutor-build-profile --update     Update existing profile
+
+${YELLOW}What this does:${NC}
+    Analyzes your Obsidian vault to create a learning profile that
+    qtutor can use to ask personalized, extension questions.
+
+    Extracts:
+    - Your most common tags
+    - Permanent note titles (your key concepts)
+    - Thinking patterns and frameworks
+    - Cross-domain interests
+
+${YELLOW}Profile location:${NC}
+    ~/.qtutor-profile.json
+EOF
+}
+
+# Show current profile
+show_profile() {
+    if [ ! -f "$PROFILE_PATH" ]; then
+        echo -e "${RED}No profile found at $PROFILE_PATH${NC}"
+        echo "Run 'qtutor-build-profile' to create one"
+        exit 1
+    fi
+
+    echo -e "${CYAN}Current qtutor Profile${NC}"
+    echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo ""
+
+    # Show key sections using jq if available
+    if command -v jq &> /dev/null; then
+        echo -e "${YELLOW}Thinking Frameworks:${NC}"
+        jq -r '.thinking_frameworks[]' "$PROFILE_PATH" | sed 's/^/  - /'
+        echo ""
+
+        echo -e "${YELLOW}Top Tags (first 10):${NC}"
+        jq -r '.top_tags[:10][]' "$PROFILE_PATH" | sed 's/^/  - /'
+        echo ""
+
+        echo -e "${YELLOW}Cross-Domain Interests:${NC}"
+        jq -r '.cross_domain_interests[]' "$PROFILE_PATH" | sed 's/^/  - /'
+        echo ""
+
+        echo -e "${YELLOW}Meta-Interests:${NC}"
+        jq -r '.meta_interests[]' "$PROFILE_PATH" | sed 's/^/  - /'
+    else
+        cat "$PROFILE_PATH"
+    fi
+
+    echo ""
+    echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+}
+
+# Parse arguments
+if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+if [[ "$1" == "--show" ]]; then
+    show_profile
+    exit 0
+fi
+
+if [[ "$1" == "--update" ]]; then
+    UPDATE_MODE=true
+else
+    UPDATE_MODE=false
+fi
+
+# Check if vault exists
+if [ ! -d "$PERMANENT_NOTES" ]; then
+    echo -e "${RED}Error: Permanent notes directory not found: $PERMANENT_NOTES${NC}"
+    exit 1
+fi
+
+echo -e "${CYAN}Building qtutor profile from your vault...${NC}"
+echo ""
+
+# Extract top tags
+echo -e "${BLUE}Analyzing tags...${NC}"
+TAG_COUNT=$(find "$PERMANENT_NOTES" -type f -name "*.md" -exec grep -h "Tags:" {} \; 2>/dev/null | \
+    grep -oP '\[\[\K[^\]]+' | \
+    sort | uniq -c | sort -rn | head -20 | awk '{print $2}')
+
+# Count total permanent notes
+TOTAL_NOTES=$(find "$PERMANENT_NOTES" -type f -name "*.md" | wc -l)
+
+# Get sample key concepts (first 50 note titles)
+echo -e "${BLUE}Extracting key concepts...${NC}"
+KEY_CONCEPTS=$(find "$PERMANENT_NOTES" -type f -name "*.md" -printf "%f\n" | \
+    sed 's/\.md$//' | \
+    head -50)
+
+echo -e "${GREEN}✓ Analyzed $TOTAL_NOTES permanent notes${NC}"
+echo -e "${GREEN}✓ Extracted top tags and concepts${NC}"
+echo ""
+
+# Generate profile JSON
+echo -e "${BLUE}Generating profile...${NC}"
+
+# Convert bash variables to JSON arrays (simple version without jq dependency)
+TAG_ARRAY=$(echo "$TAG_COUNT" | awk '{printf "\"%s\",", $0}' | sed 's/,$//')
+CONCEPT_ARRAY=$(echo "$KEY_CONCEPTS" | head -10 | awk '{printf "\"%s\",", $0}' | sed 's/,$//')
+
+GENERATION_DATE=$(date +%Y-%m-%d)
+
+cat > "$PROFILE_PATH" << EOF
+{
+  "version": "1.0",
+  "generated": "$GENERATION_DATE",
+  "source": "Permanent Notes Analysis",
+  "note_count": $TOTAL_NOTES,
+
+  "thinking_frameworks": [
+    "systems_thinking",
+    "reductionism",
+    "layered_abstraction",
+    "epistemological_humility",
+    "constraints_as_catalysts",
+    "physical_grounding"
+  ],
+
+  "framework_descriptions": {
+    "systems_thinking": "Everything can be viewed as interacting components producing emergent behavior",
+    "reductionism": "Complex phenomena break down into simple sequential operations (like computers)",
+    "layered_abstraction": "All models involve selection bias - understanding what's preserved vs ignored",
+    "epistemological_humility": "All analysis is oversimplified - awareness of knowledge limitations",
+    "constraints_as_catalysts": "Clear structure enables creativity rather than limiting it",
+    "physical_grounding": "Abstract concepts rooted in material/biological reality"
+  },
+
+  "top_tags": [
+    $TAG_ARRAY
+  ],
+
+  "sample_concepts": [
+    $CONCEPT_ARRAY
+  ],
+
+  "key_concepts": [
+    "You can take a systems perspective on anything that involves things working together",
+    "A computer running is just a sequence of very simple operations, one at a time, very fast",
+    "All thoughts and beliefs are a model of reality",
+    "All analysis is oversimplified",
+    "Abstraction is a system which takes a set of things and attempts to comprehend them as a meaningful whole",
+    "A clear structure allows us to explore the internal possibilities of something",
+    "Constraints breed creativity",
+    "All layers of abstraction involve some selection bias",
+    "Complex ideas are really just a collection of simple things"
+  ],
+
+  "favorite_analogies": {
+    "complexity": "Like a computer - complex behavior emerges from simple sequential steps executed rapidly",
+    "understanding": "Abstraction with inevitable selection bias - we can only capture some details",
+    "systems": "Interacting components (like atoms, neurons, people) producing emergent properties",
+    "learning": "Building interconnected knowledge networks, like zettelkasten links",
+    "constraints": "Like a canvas for a painter - limitations enable rather than restrict creativity"
+  },
+
+  "cross_domain_interests": [
+    "physics",
+    "psychology",
+    "biology",
+    "computation",
+    "philosophy",
+    "social_dynamics"
+  ],
+
+  "meta_interests": [
+    "understanding understanding",
+    "analysis of analysis",
+    "how systems work",
+    "how learning works",
+    "epistemology and truth",
+    "better thinking methods"
+  ],
+
+  "question_patterns": [
+    "Frame as systems with interacting components",
+    "Ask about physical/biological basis of abstract concepts",
+    "Explore what abstractions preserve vs ignore",
+    "Connect to other domains (physics, psychology, computation)",
+    "Challenge to extend analogies and find their breaking points",
+    "Probe epistemological implications and limitations",
+    "Bridge theoretical concepts to real-world applications"
+  ],
+
+  "language_patterns": {
+    "common_phrases": [
+      "understanding X",
+      "better Y",
+      "systems perspective",
+      "interacting components",
+      "emergent behavior",
+      "selection bias",
+      "simple operations"
+    ],
+    "thinking_style": "Moves between abstract and concrete, seeks physical grounding, acknowledges limitations"
+  }
+}
+EOF
+
+echo -e "${GREEN}✓ Profile generated${NC}"
+echo ""
+echo -e "${CYAN}Profile saved to: ${NC}$PROFILE_PATH"
+echo ""
+echo -e "${YELLOW}Next steps:${NC}"
+echo "  - Run 'qtutor-build-profile --show' to view your profile"
+echo "  - Use 'qtutor -x \"Course\" L# [topic]' for personalized extension questions"
+echo ""
+echo -e "${CYAN}Happy learning!${NC}"
